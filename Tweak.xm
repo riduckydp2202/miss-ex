@@ -9,16 +9,12 @@
 #import <CoreTelephony/CTCarrier.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
-#include <sys/mount.h>
 #include <sys/utsname.h>
 #include <mach-o/dyld.h>
 #include <dlfcn.h>
-#include <fcntl.h>
-#include <stdarg.h>
 #include <string.h>
 #include <errno.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <unistd.h>
 
 // ==================== PATHS ====================
@@ -127,7 +123,6 @@ static BOOL jb_dylib(const char *name) {
 // ==================== CONFIG LOAD ====================
 
 static NSString *resolve_prefs_path(void) {
-    // Use POSIX access directly while gLoadingCfg = YES so hooks never mask our own plist
     if (access(PREFS_ROOTLESS.UTF8String, F_OK) == 0 ||
         access("/var/jb/var/mobile/Library/Preferences", F_OK) == 0) {
         return PREFS_ROOTLESS;
@@ -166,7 +161,7 @@ static void reload_callback(CFNotificationCenterRef c, void *o,
 
 // ==================== C HOOKS ====================
 
-// --- stat family ---
+// --- stat / lstat / access / fopen ---
 static int (*orig_stat)(const char *, struct stat *);
 static int hook_stat(const char *p, struct stat *b) {
     if (gEnabled && gHideJB && jb_path(p)) { errno = ENOENT; return -1; }
@@ -179,63 +174,19 @@ static int hook_lstat(const char *p, struct stat *b) {
     return orig_lstat(p, b);
 }
 
-static int (*orig_fstatat)(int, const char *, struct stat *, int);
-static int hook_fstatat(int dirfd, const char *p, struct stat *b, int flags) {
-    if (gEnabled && gHideJB && jb_path(p)) { errno = ENOENT; return -1; }
-    return orig_fstatat(dirfd, p, b, flags);
-}
-
-static int (*orig_statfs)(const char *, struct statfs *);
-static int hook_statfs(const char *p, struct statfs *b) {
-    if (gEnabled && gHideJB && jb_path(p)) { errno = ENOENT; return -1; }
-    return orig_statfs(p, b);
-}
-
-// --- access / faccessat ---
 static int (*orig_access)(const char *, int);
 static int hook_access(const char *p, int m) {
     if (gEnabled && gHideJB && jb_path(p)) { errno = ENOENT; return -1; }
     return orig_access(p, m);
 }
 
-// --- fopen / open / openat ---
 static FILE *(*orig_fopen)(const char *, const char *);
 static FILE *hook_fopen(const char *p, const char *m) {
     if (gEnabled && gHideJB && jb_path(p)) { errno = ENOENT; return NULL; }
     return orig_fopen(p, m);
 }
 
-static int (*orig_open)(const char *, int, ...);
-static int hook_open(const char *p, int oflag, ...) {
-    if (gEnabled && gHideJB && jb_path(p)) { errno = ENOENT; return -1; }
-    mode_t mode = 0;
-    if (oflag & O_CREAT) {
-        va_list ap;
-        va_start(ap, oflag);
-        mode = (mode_t)va_arg(ap, int);
-        va_end(ap);
-        return orig_open(p, oflag, mode);
-    }
-    return orig_open(p, oflag);
-}
-
-// --- fork (sandboxed apps must not be able to fork) ---
-static pid_t (*orig_fork)(void);
-static pid_t hook_fork(void) {
-    if (gEnabled && gHideJB) { errno = EPERM; return -1; }
-    return orig_fork();
-}
-
-// --- getenv (hide DYLD_INSERT_LIBRARIES) ---
-static char *(*orig_getenv)(const char *);
-static char *hook_getenv(const char *name) {
-    if (gEnabled && gHideJB && name && strcmp(name, "DYLD_INSERT_LIBRARIES") == 0) {
-        return NULL;
-    }
-    return orig_getenv(name);
-}
-
-// --- sysctlbyname / sysctl / uname: model & board spoof ---
+// --- sysctlbyname & uname: model / board spoof ---
 static int write_sysctl_string(const char *s, void *oldp, size_t *oldlen) {
     size_t need = strlen(s) + 1;
     if (!oldlen) return 0;
@@ -268,22 +219,6 @@ static int hook_sctl(const char *name, void *oldp, size_t *oldlen,
         }
     }
     return orig_sctl(name, oldp, oldlen, newp, newlen);
-}
-
-static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t);
-static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlen,
-                       void *newp, size_t newlen) {
-    if (gEnabled && gProfile && name && namelen >= 2 && name[0] == CTL_HW) {
-        if (name[1] == HW_MACHINE) {
-            NSString *m = gProfile[@"model"];
-            if (m.length) return write_sysctl_string(m.UTF8String, oldp, oldlen);
-        }
-        if (name[1] == HW_MODEL) {
-            NSString *b = gProfile[@"boardId"];
-            if (b.length) return write_sysctl_string(b.UTF8String, oldp, oldlen);
-        }
-    }
-    return orig_sysctl(name, namelen, oldp, oldlen, newp, newlen);
 }
 
 static int (*orig_uname)(struct utsname *);
@@ -477,7 +412,6 @@ static intptr_t hook_img_slide(uint32_t idx) {
 
 %ctor {
     NSString *bid = NSBundle.mainBundle.bundleIdentifier;
-    // Skip our own app and critical system daemons that do not need spoofing
     if (!bid.length ||
         [bid isEqualToString:@"com.noob.iclean"] ||
         [bid isEqualToString:@"com.apple.springboard"]) {
@@ -486,8 +420,6 @@ static intptr_t hook_img_slide(uint32_t idx) {
 
     @autoreleasepool { load_config(); }
 
-    // Always attach hooks in target UIKit apps when enabled or live-reloadable,
-    // except skip heavy C hooks if globally disabled AND hideJailbreak is off.
     if (!gEnabled) {
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
@@ -498,18 +430,12 @@ static intptr_t hook_img_slide(uint32_t idx) {
         return;
     }
 
-    // C hooks
+    // Only hook safe libc / dyld functions (avoid raw libsystem_kernel syscall stubs on ElleKit)
     MSHookFunction((void *)stat,         (void *)hook_stat,    (void **)&orig_stat);
     MSHookFunction((void *)lstat,        (void *)hook_lstat,   (void **)&orig_lstat);
-    MSHookFunction((void *)fstatat,      (void *)hook_fstatat, (void **)&orig_fstatat);
-    MSHookFunction((void *)statfs,       (void *)hook_statfs,  (void **)&orig_statfs);
     MSHookFunction((void *)access,       (void *)hook_access,  (void **)&orig_access);
     MSHookFunction((void *)fopen,        (void *)hook_fopen,   (void **)&orig_fopen);
-    MSHookFunction((void *)open,         (void *)hook_open,    (void **)&orig_open);
-    MSHookFunction((void *)fork,         (void *)hook_fork,    (void **)&orig_fork);
-    MSHookFunction((void *)getenv,       (void *)hook_getenv,  (void **)&orig_getenv);
     MSHookFunction((void *)sysctlbyname, (void *)hook_sctl,    (void **)&orig_sctl);
-    MSHookFunction((void *)sysctl,       (void *)hook_sysctl,  (void **)&orig_sysctl);
     MSHookFunction((void *)uname,        (void *)hook_uname,   (void **)&orig_uname);
 
     if (gHideJB) {
@@ -524,7 +450,6 @@ static intptr_t hook_img_slide(uint32_t idx) {
         %init(JBHider);
     }
 
-    // Always init ObjC spoof groups when enabled so live reload works seamlessly
     %init(DeviceSpoof);
     %init(CarrierSpoof);
 
