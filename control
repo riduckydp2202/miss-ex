@@ -5,5 +5,5 @@ Architecture: iphoneos-arm64
 Description: Per-app device spoof + jailbreak hider
 Maintainer: noob
 Author: noob
-Section: Tweaks
+Section: System
 Depends: mobilesubstrate | org.coolstar.libhooker | ellekit, firmware (>= 14.0)
