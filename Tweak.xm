@@ -22,8 +22,18 @@
 #define PREFS_ROOTFUL  @"/var/mobile/Library/Preferences/com.noob.iclean.plist"
 #define PREFS_ROOTLESS @"/var/jb/var/mobile/Library/Preferences/com.noob.iclean.plist"
 
+// Guard against garbage pointers (e.g. 0x601 passed by Shopee to stat()).
+// iOS user-space addresses are always >= one page (0x4000 on arm64).
+// Anything below that is a file descriptor, errno code, or other integer
+// cast to pointer — never a string — and strncmp/strstr on it = SIGSEGV.
+static BOOL is_valid_ptr(const void *p) {
+    return p != NULL && (uintptr_t)p >= 0x4000;
+}
+
 static BOOL is_own_prefs_c(const char *p) {
-    return p && strstr(p, "com.noob.iclean.plist") != NULL;
+    // is_valid_ptr check here because this is called before the main jb_path
+    // NULL / range check and p could already be garbage at this point.
+    return is_valid_ptr(p) && strstr(p, "com.noob.iclean.plist") != NULL;
 }
 
 // ==================== STATE ====================
@@ -31,7 +41,10 @@ static BOOL is_own_prefs_c(const char *p) {
 static NSDictionary *gProfile      = nil;
 static BOOL          gHideJB       = NO;
 static BOOL          gEnabled      = NO;
+static BOOL          gDebugLog     = NO;
 static BOOL          gLoadingCfg   = NO;
+
+#define IC_LOG(fmt, ...) do { if (gDebugLog) NSLog(@"[iClean] " fmt, ##__VA_ARGS__); } while (0)
 
 // ==================== JB PATH & DYLIB TABLES ====================
 
@@ -94,7 +107,10 @@ static const char *kJBDylibs[] = {
 };
 
 static BOOL jb_path(const char *p) {
-    if (!p || gLoadingCfg || is_own_prefs_c(p)) return NO;
+    // is_valid_ptr first — before ANY string op — because callers like
+    // hook_stat receive whatever the app passed to stat(), including
+    // integers cast to pointer (e.g. 0x601 seen in Shopee crash log).
+    if (!is_valid_ptr(p) || gLoadingCfg || is_own_prefs_c(p)) return NO;
 
     for (int i = 0; kJBPaths[i]; i++) {
         size_t len = strlen(kJBPaths[i]);
@@ -113,7 +129,7 @@ static BOOL jb_path(const char *p) {
 }
 
 static BOOL jb_dylib(const char *name) {
-    if (!name) return NO;
+    if (!is_valid_ptr(name)) return NO;
     for (int i = 0; kJBDylibs[i]; i++) {
         if (strstr(name, kJBDylibs[i])) return YES;
     }
@@ -136,9 +152,10 @@ static void load_config(void) {
         NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:resolve_prefs_path()];
         gLoadingCfg = NO;
 
-        gEnabled = [raw[@"enabled"] boolValue];
-        gHideJB  = [raw[@"hideJailbreak"] boolValue];
-        gProfile = nil;
+        gEnabled  = [raw[@"enabled"] boolValue];
+        gHideJB   = [raw[@"hideJailbreak"] boolValue];
+        gDebugLog = [raw[@"debugLog"] boolValue];
+        gProfile  = nil;
 
         if (!gEnabled || !raw) return;
 
@@ -150,6 +167,7 @@ static void load_config(void) {
         if (pid.length && profiles[pid]) {
             gProfile = [profiles[pid] copy];
         }
+        IC_LOG(@"config loaded bid=%@ enabled=%d hideJB=%d profile=%@", bid, gEnabled, gHideJB, gProfile[@"name"] ?: @"(none)");
     }
 }
 
@@ -211,11 +229,17 @@ static int hook_sctl(const char *name, void *oldp, size_t *oldlen,
     if (gEnabled && gProfile && name) {
         if (strcmp(name, "hw.machine") == 0) {
             NSString *m = gProfile[@"model"];
-            if (m.length) return write_sysctl_string(m.UTF8String, oldp, oldlen);
+            if (m.length) {
+                if (oldp) IC_LOG(@"sysctlbyname(hw.machine) -> %@", m);
+                return write_sysctl_string(m.UTF8String, oldp, oldlen);
+            }
         }
         if (strcmp(name, "hw.model") == 0) {
             NSString *b = gProfile[@"boardId"];
-            if (b.length) return write_sysctl_string(b.UTF8String, oldp, oldlen);
+            if (b.length) {
+                if (oldp) IC_LOG(@"sysctlbyname(hw.model) -> %@", b);
+                return write_sysctl_string(b.UTF8String, oldp, oldlen);
+            }
         }
     }
     return orig_sctl(name, oldp, oldlen, newp, newlen);
@@ -226,7 +250,10 @@ static int hook_uname(struct utsname *buf) {
     int r = orig_uname(buf);
     if (r == 0 && buf && gEnabled && gProfile) {
         NSString *m = gProfile[@"model"];
-        if (m.length) strlcpy(buf->machine, m.UTF8String, sizeof(buf->machine));
+        if (m.length) {
+            IC_LOG(@"uname.machine -> %@", m);
+            strlcpy(buf->machine, m.UTF8String, sizeof(buf->machine));
+        }
     }
     return r;
 }
@@ -320,6 +347,7 @@ static intptr_t hook_img_slide(uint32_t idx) {
 - (NSUUID *)identifierForVendor {
     if (!gEnabled || !gProfile) return %orig;
     NSString *v = gProfile[@"idfv"];
+    if (v.length) IC_LOG(@"UIDevice.identifierForVendor -> %@", v);
     return (v.length) ? [[NSUUID alloc] initWithUUIDString:v] : %orig;
 }
 - (NSString *)name {
@@ -330,6 +358,7 @@ static intptr_t hook_img_slide(uint32_t idx) {
 - (NSString *)systemVersion {
     if (!gEnabled || !gProfile) return %orig;
     NSString *v = gProfile[@"systemVersion"];
+    if (v.length) IC_LOG(@"UIDevice.systemVersion -> %@", v);
     return v.length ? v : %orig;
 }
 - (NSString *)model {
@@ -367,6 +396,7 @@ static intptr_t hook_img_slide(uint32_t idx) {
 - (NSUUID *)advertisingIdentifier {
     if (!gEnabled || !gProfile) return %orig;
     NSString *v = gProfile[@"idfa"];
+    if (v.length) IC_LOG(@"ASIdentifierManager.advertisingIdentifier -> %@", v);
     return (v.length) ? [[NSUUID alloc] initWithUUIDString:v] : %orig;
 }
 - (BOOL)isAdvertisingTrackingEnabled {
