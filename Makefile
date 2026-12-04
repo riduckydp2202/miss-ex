@@ -28,8 +28,8 @@ iClean_INSTALL_PATH       = /Applications
 # ---- Tweak ----
 TWEAK_NAME = iCleanTweak
 
-iCleanTweak_FILES           = Tweak.xm
-iCleanTweak_FRAMEWORKS      = UIKit Foundation AdSupport CoreTelephony
+iCleanTweak_FILES           = Tweak.xm fishhook.c
+iCleanTweak_FRAMEWORKS      = UIKit Foundation AdSupport CoreTelephony CoreLocation
 iCleanTweak_WEAK_FRAMEWORKS = AppTrackingTransparency
 iCleanTweak_CFLAGS          = -fobjc-arc -Wno-deprecated-declarations
 iCleanTweak_LIBRARIES       = substrate

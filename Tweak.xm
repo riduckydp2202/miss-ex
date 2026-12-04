@@ -1,11 +1,13 @@
 // lang: Logos/ObjC++, file: Tweak.xm, target: iOS 14-15 arm64 Rootless/Rootful, Theos/ElleKit/Substrate
 // build: make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
-// links: Substrate/ElleKit, Foundation, UIKit, AdSupport, CoreTelephony, AppTrackingTransparency
+// links: Substrate/ElleKit, Foundation, UIKit, AdSupport, CoreTelephony, CoreLocation, AppTrackingTransparency
 
 #import <substrate.h>
 #import <UIKit/UIKit.h>
 #import <AdSupport/ASIdentifierManager.h>
 #import <CoreTelephony/CTCarrier.h>
+#import <CoreLocation/CoreLocation.h>
+#include "fishhook.h"
 #include <os/log.h>
 #include <pthread.h>
 #include <sys/sysctl.h>
@@ -25,13 +27,14 @@ static BOOL is_own_prefs_c(const char *p) {
 
 // ==================== STATE ====================
 
-static pthread_mutex_t gLock       = PTHREAD_MUTEX_INITIALIZER;
-static NSDictionary   *gProfile    = nil;
-static BOOL            gHideJB     = NO;
-static BOOL            gEnabled    = NO;
-static BOOL            gSafeMode   = YES;
-static BOOL            gDebugLog   = NO;
-static BOOL            gLoadingCfg = NO;
+static pthread_mutex_t gLock        = PTHREAD_MUTEX_INITIALIZER;
+static NSDictionary   *gProfile     = nil;
+static BOOL            gHideJB      = NO;
+static BOOL            gEnabled     = NO;
+static BOOL            gSafeMode    = YES;
+static BOOL            gUseFishhook = NO;
+static BOOL            gDebugLog    = NO;
+static BOOL            gLoadingCfg  = NO;
 
 #define IC_LOG(fmt, ...) do { \
     if (gDebugLog) { \
@@ -114,10 +117,11 @@ static void load_config(void) {
         NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:path];
         gLoadingCfg = NO;
 
-        BOOL enabled  = [raw[@"enabled"] boolValue];
-        BOOL hideJB   = [raw[@"hideJailbreak"] boolValue];
-        BOOL safeMode = (raw[@"safeMode"] != nil) ? [raw[@"safeMode"] boolValue] : YES;
-        BOOL debugLog = [raw[@"debugLog"] boolValue];
+        BOOL enabled     = [raw[@"enabled"] boolValue];
+        BOOL hideJB      = [raw[@"hideJailbreak"] boolValue];
+        BOOL safeMode    = (raw[@"safeMode"] != nil) ? [raw[@"safeMode"] boolValue] : YES;
+        BOOL useFishhook = [raw[@"useFishhook"] boolValue];
+        BOOL debugLog    = [raw[@"debugLog"] boolValue];
 
         NSDictionary *nextProfile = nil;
         NSString *bid = NSBundle.mainBundle.bundleIdentifier;
@@ -131,15 +135,16 @@ static void load_config(void) {
         }
 
         pthread_mutex_lock(&gLock);
-        gEnabled  = enabled;
-        gHideJB   = hideJB;
-        gSafeMode = safeMode;
-        gDebugLog = debugLog;
-        gProfile  = nextProfile;
+        gEnabled     = enabled;
+        gHideJB      = hideJB;
+        gSafeMode    = safeMode;
+        gUseFishhook = useFishhook;
+        gDebugLog    = debugLog;
+        gProfile     = nextProfile;
         pthread_mutex_unlock(&gLock);
 
-        IC_LOG(@"bid=%@ raw=%d enabled=%d safeMode=%d hideJB=%d profile=%@",
-               bid ?: @"(nil)", raw != nil, enabled, safeMode, hideJB,
+        IC_LOG(@"bid=%@ raw=%d enabled=%d safeMode=%d fishhook=%d hideJB=%d profile=%@",
+               bid ?: @"(nil)", raw != nil, enabled, safeMode, useFishhook, hideJB,
                nextProfile[@"name"] ?: @"(none)");
     }
 }
@@ -170,11 +175,11 @@ static int write_sysctl_string(const char *s, void *oldp, size_t *oldlen) {
     return 0;
 }
 
-static int (*orig_sctl)(const char *, void *, size_t *, void *, size_t);
+static int (*orig_sctl)(const char *, void *, size_t *, void *, size_t) = sysctlbyname;
 static int hook_sctl(const char *name, void *oldp, size_t *oldlen,
                      void *newp, size_t newlen) {
     NSDictionary *prof = snapshot_profile();
-    if (gEnabled && !gSafeMode && prof && name) {
+    if (gEnabled && (!gSafeMode || gUseFishhook) && prof && name) {
         if (strcmp(name, "hw.machine") == 0) {
             NSString *m = prof[@"model"];
             if (m.length) {
@@ -193,11 +198,11 @@ static int hook_sctl(const char *name, void *oldp, size_t *oldlen,
     return orig_sctl(name, oldp, oldlen, newp, newlen);
 }
 
-static int (*orig_uname)(struct utsname *);
+static int (*orig_uname)(struct utsname *) = uname;
 static int hook_uname(struct utsname *buf) {
     int r = orig_uname(buf);
     NSDictionary *prof = snapshot_profile();
-    if (r == 0 && buf && gEnabled && !gSafeMode && prof) {
+    if (r == 0 && buf && gEnabled && (!gSafeMode || gUseFishhook) && prof) {
         NSString *m = prof[@"model"];
         if (m.length) {
             IC_LOG(@"uname.machine -> %@", m);
@@ -378,6 +383,86 @@ static int hook_uname(struct utsname *buf) {
 
 %end // CarrierSpoof
 
+// ---- Locale, TimeZone, GPS spoof ----
+%group EnvSpoof
+
+%hook NSTimeZone
++ (NSTimeZone *)localTimeZone {
+    NSDictionary *prof = snapshot_profile();
+    if (gEnabled && prof) {
+        NSString *tz = prof[@"timezone"];
+        if (tz.length) {
+            NSTimeZone *custom = [NSTimeZone timeZoneWithName:tz];
+            if (custom) return custom;
+        }
+    }
+    return %orig;
+}
++ (NSTimeZone *)defaultTimeZone {
+    NSDictionary *prof = snapshot_profile();
+    if (gEnabled && prof) {
+        NSString *tz = prof[@"timezone"];
+        if (tz.length) {
+            NSTimeZone *custom = [NSTimeZone timeZoneWithName:tz];
+            if (custom) return custom;
+        }
+    }
+    return %orig;
+}
+%end
+
+%hook NSLocale
++ (NSLocale *)currentLocale {
+    NSDictionary *prof = snapshot_profile();
+    if (gEnabled && prof) {
+        NSString *loc = prof[@"locale"];
+        if (loc.length) return [NSLocale localeWithLocaleIdentifier:loc];
+    }
+    return %orig;
+}
++ (NSLocale *)autoupdatingCurrentLocale {
+    NSDictionary *prof = snapshot_profile();
+    if (gEnabled && prof) {
+        NSString *loc = prof[@"locale"];
+        if (loc.length) return [NSLocale localeWithLocaleIdentifier:loc];
+    }
+    return %orig;
+}
+%end
+
+%hook CLLocation
+- (CLLocationCoordinate2D)coordinate {
+    CLLocationCoordinate2D orig = %orig;
+    NSDictionary *prof = snapshot_profile();
+    if (gEnabled && prof) {
+        NSString *latStr = prof[@"lat"];
+        NSString *lonStr = prof[@"lon"];
+        if (latStr.length && lonStr.length) {
+            orig.latitude  = latStr.doubleValue;
+            orig.longitude = lonStr.doubleValue;
+        }
+    }
+    return orig;
+}
+%end
+
+%hook CLLocationManager
+- (CLLocation *)location {
+    NSDictionary *prof = snapshot_profile();
+    if (gEnabled && prof) {
+        NSString *latStr = prof[@"lat"];
+        NSString *lonStr = prof[@"lon"];
+        if (latStr.length && lonStr.length) {
+            return [[CLLocation alloc] initWithLatitude:latStr.doubleValue
+                                              longitude:lonStr.doubleValue];
+        }
+    }
+    return %orig;
+}
+%end
+
+%end // EnvSpoof
+
 // ==================== CONSTRUCTOR ====================
 
 %ctor {
@@ -402,12 +487,20 @@ static int hook_uname(struct utsname *buf) {
     }
 
     if (snapshot_profile()) {
-        if (!gSafeMode) {
+        if (gUseFishhook) {
+            struct rebinding rebinds[] = {
+                {"sysctlbyname", (void *)hook_sctl,  (void **)&orig_sctl},
+                {"uname",        (void *)hook_uname, (void **)&orig_uname},
+            };
+            rebind_symbols(rebinds, 2);
+            IC_LOG(@"fishhook installed for %@", bid);
+        } else if (!gSafeMode) {
             MSHookFunction((void *)sysctlbyname, (void *)hook_sctl,  (void **)&orig_sctl);
             MSHookFunction((void *)uname,        (void *)hook_uname, (void **)&orig_uname);
         }
         %init(DeviceSpoof);
         %init(CarrierSpoof);
+        %init(EnvSpoof);
     }
 
     if (gHideJB) {
