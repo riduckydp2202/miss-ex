@@ -1,0 +1,9 @@
+Package: com.noob.iclean
+Name: iClean
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Per-app device spoof + jailbreak hider
+Maintainer: noob
+Author: noob
+Section: Tweaks
+Depends: mobilesubstrate | org.coolstar.libhooker | ellekit, firmware (>= 14.0)

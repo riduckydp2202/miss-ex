@@ -1,0 +1,47 @@
+name: Build iClean .deb
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      scheme:
+        description: "Package scheme (rootless for Dopamine/palera1n, rootful for unc0ver/checkra1n)"
+        required: true
+        default: "rootless"
+        type: choice
+        options:
+          - rootless
+          - rootful
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Theos, Linux toolchain, and iOS SDK
+        env:
+          CI: "true"
+        run: |
+          export THEOS="$HOME/theos"
+          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+
+      - name: Build .deb package
+        run: |
+          SCHEME="${{ github.event.inputs.scheme || 'rootless' }}"
+          if [ "$SCHEME" = "rootful" ]; then
+            make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=
+          else
+            make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          fi
+          ls -lh packages/
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iClean-deb-${{ github.event.inputs.scheme || 'rootless' }}
+          path: packages/*.deb
