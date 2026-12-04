@@ -6,6 +6,8 @@
 #import <UIKit/UIKit.h>
 #import <AdSupport/ASIdentifierManager.h>
 #import <CoreTelephony/CTCarrier.h>
+#include <os/log.h>
+#include <pthread.h>
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <string.h>
@@ -23,13 +25,33 @@ static BOOL is_own_prefs_c(const char *p) {
 
 // ==================== STATE ====================
 
-static NSDictionary *gProfile    = nil;
-static BOOL          gHideJB     = NO;
-static BOOL          gEnabled    = NO;
-static BOOL          gDebugLog   = NO;
-static BOOL          gLoadingCfg = NO;
+static pthread_mutex_t gLock       = PTHREAD_MUTEX_INITIALIZER;
+static NSDictionary   *gProfile    = nil;
+static BOOL            gHideJB     = NO;
+static BOOL            gEnabled    = NO;
+static BOOL            gSafeMode   = YES;
+static BOOL            gDebugLog   = NO;
+static BOOL            gLoadingCfg = NO;
 
-#define IC_LOG(fmt, ...) do { if (gDebugLog) NSLog(@"[iClean] " fmt, ##__VA_ARGS__); } while (0)
+#define IC_LOG(fmt, ...) do { \
+    if (gDebugLog) { \
+        NSString *_msg = [NSString stringWithFormat:fmt, ##__VA_ARGS__]; \
+        os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR, "[iClean] %{public}@", _msg); \
+    } \
+} while (0)
+
+static NSDictionary *snapshot_profile(void) {
+    pthread_mutex_lock(&gLock);
+    NSDictionary *p = gProfile;
+    pthread_mutex_unlock(&gLock);
+    return p;
+}
+
+static NSUUID *safe_uuid(NSString *str) {
+    if (!str.length) return nil;
+    NSString *trimmed = [str stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return [[NSUUID alloc] initWithUUIDString:trimmed];
+}
 
 // ==================== JB PATH TABLE ====================
 
@@ -87,27 +109,38 @@ static NSString *resolve_prefs_path(void) {
 
 static void load_config(void) {
     @autoreleasepool {
+        NSString *path = resolve_prefs_path();
         gLoadingCfg = YES;
-        NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:resolve_prefs_path()];
+        NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:path];
         gLoadingCfg = NO;
 
-        gEnabled  = [raw[@"enabled"] boolValue];
-        gHideJB   = [raw[@"hideJailbreak"] boolValue];
-        gDebugLog = [raw[@"debugLog"] boolValue];
-        gProfile  = nil;
+        BOOL enabled  = [raw[@"enabled"] boolValue];
+        BOOL hideJB   = [raw[@"hideJailbreak"] boolValue];
+        BOOL safeMode = (raw[@"safeMode"] != nil) ? [raw[@"safeMode"] boolValue] : YES;
+        BOOL debugLog = [raw[@"debugLog"] boolValue];
 
-        if (!gEnabled || !raw) return;
-
+        NSDictionary *nextProfile = nil;
         NSString *bid = NSBundle.mainBundle.bundleIdentifier;
-        if (!bid.length) return;
-        NSDictionary *apps     = raw[@"apps"];
-        NSString     *pid      = apps[bid];
-        NSDictionary *profiles = raw[@"profiles"];
-        if (pid.length && profiles[pid]) {
-            gProfile = [profiles[pid] copy];
+        if (enabled && raw && bid.length) {
+            NSDictionary *apps     = raw[@"apps"];
+            NSString     *pid      = apps[bid];
+            NSDictionary *profiles = raw[@"profiles"];
+            if (pid.length && [profiles[pid] isKindOfClass:[NSDictionary class]]) {
+                nextProfile = [profiles[pid] copy];
+            }
         }
-        IC_LOG(@"config loaded bid=%@ enabled=%d hideJB=%d profile=%@",
-               bid, gEnabled, gHideJB, gProfile[@"name"] ?: @"(none)");
+
+        pthread_mutex_lock(&gLock);
+        gEnabled  = enabled;
+        gHideJB   = hideJB;
+        gSafeMode = safeMode;
+        gDebugLog = debugLog;
+        gProfile  = nextProfile;
+        pthread_mutex_unlock(&gLock);
+
+        IC_LOG(@"bid=%@ raw=%d enabled=%d safeMode=%d hideJB=%d profile=%@",
+               bid ?: @"(nil)", raw != nil, enabled, safeMode, hideJB,
+               nextProfile[@"name"] ?: @"(none)");
     }
 }
 
@@ -140,16 +173,17 @@ static int write_sysctl_string(const char *s, void *oldp, size_t *oldlen) {
 static int (*orig_sctl)(const char *, void *, size_t *, void *, size_t);
 static int hook_sctl(const char *name, void *oldp, size_t *oldlen,
                      void *newp, size_t newlen) {
-    if (gEnabled && gProfile && name) {
+    NSDictionary *prof = snapshot_profile();
+    if (gEnabled && !gSafeMode && prof && name) {
         if (strcmp(name, "hw.machine") == 0) {
-            NSString *m = gProfile[@"model"];
+            NSString *m = prof[@"model"];
             if (m.length) {
                 if (oldp) IC_LOG(@"sysctlbyname(hw.machine) -> %@", m);
                 return write_sysctl_string(m.UTF8String, oldp, oldlen);
             }
         }
         if (strcmp(name, "hw.model") == 0) {
-            NSString *b = gProfile[@"boardId"];
+            NSString *b = prof[@"boardId"];
             if (b.length) {
                 if (oldp) IC_LOG(@"sysctlbyname(hw.model) -> %@", b);
                 return write_sysctl_string(b.UTF8String, oldp, oldlen);
@@ -162,8 +196,9 @@ static int hook_sctl(const char *name, void *oldp, size_t *oldlen,
 static int (*orig_uname)(struct utsname *);
 static int hook_uname(struct utsname *buf) {
     int r = orig_uname(buf);
-    if (r == 0 && buf && gEnabled && gProfile) {
-        NSString *m = gProfile[@"model"];
+    NSDictionary *prof = snapshot_profile();
+    if (r == 0 && buf && gEnabled && !gSafeMode && prof) {
+        NSString *m = prof[@"model"];
         if (m.length) {
             IC_LOG(@"uname.machine -> %@", m);
             strlcpy(buf->machine, m.UTF8String, sizeof(buf->machine));
@@ -217,32 +252,40 @@ static int hook_uname(struct utsname *buf) {
 
 %hook UIDevice
 - (NSUUID *)identifierForVendor {
-    if (!gEnabled || !gProfile) return %orig;
-    NSString *v = gProfile[@"idfv"];
-    if (v.length) IC_LOG(@"UIDevice.identifierForVendor -> %@", v);
-    return (v.length) ? [[NSUUID alloc] initWithUUIDString:v] : %orig;
+    NSDictionary *prof = snapshot_profile();
+    if (!gEnabled || !prof) return %orig;
+    NSUUID *u = safe_uuid(prof[@"idfv"]);
+    if (u) {
+        IC_LOG(@"UIDevice.identifierForVendor -> %@", u.UUIDString);
+        return u;
+    }
+    return %orig;
 }
 - (NSString *)name {
-    if (!gEnabled || !gProfile) return %orig;
-    NSString *v = gProfile[@"deviceName"];
+    NSDictionary *prof = snapshot_profile();
+    if (!gEnabled || !prof) return %orig;
+    NSString *v = prof[@"deviceName"];
     return v.length ? v : %orig;
 }
 - (NSString *)systemVersion {
-    if (!gEnabled || !gProfile) return %orig;
-    NSString *v = gProfile[@"systemVersion"];
+    NSDictionary *prof = snapshot_profile();
+    if (!gEnabled || !prof) return %orig;
+    NSString *v = prof[@"systemVersion"];
     NSString *realVer = %orig;
     if (!v.length || [v isEqualToString:realVer]) return realVer;
     IC_LOG(@"UIDevice.systemVersion -> %@", v);
     return v;
 }
 - (NSString *)model {
-    if (!gEnabled || !gProfile) return %orig;
-    NSString *v = gProfile[@"modelDisplay"];
+    NSDictionary *prof = snapshot_profile();
+    if (!gEnabled || !prof) return %orig;
+    NSString *v = prof[@"modelDisplay"];
     return v.length ? v : %orig;
 }
 - (NSString *)localizedModel {
-    if (!gEnabled || !gProfile) return %orig;
-    NSString *v = gProfile[@"modelDisplay"];
+    NSDictionary *prof = snapshot_profile();
+    if (!gEnabled || !prof) return %orig;
+    NSString *v = prof[@"modelDisplay"];
     return v.length ? v : %orig;
 }
 %end
@@ -250,8 +293,9 @@ static int hook_uname(struct utsname *buf) {
 %hook NSProcessInfo
 - (NSOperatingSystemVersion)operatingSystemVersion {
     NSOperatingSystemVersion ver = %orig;
-    if (!gEnabled || !gProfile) return ver;
-    NSString *v = gProfile[@"systemVersion"];
+    NSDictionary *prof = snapshot_profile();
+    if (!gEnabled || !prof) return ver;
+    NSString *v = prof[@"systemVersion"];
     if (!v.length) return ver;
     NSArray<NSString *> *parts = [v componentsSeparatedByString:@"."];
     NSInteger maj = parts.count >= 1 ? parts[0].integerValue : ver.majorVersion;
@@ -267,8 +311,9 @@ static int hook_uname(struct utsname *buf) {
 }
 - (NSString *)operatingSystemVersionString {
     NSString *orig = %orig;
-    if (!gEnabled || !gProfile) return orig;
-    NSString *v = gProfile[@"systemVersion"];
+    NSDictionary *prof = snapshot_profile();
+    if (!gEnabled || !prof) return orig;
+    NSString *v = prof[@"systemVersion"];
     if (!v.length || [orig containsString:v]) return orig;
     return [NSString stringWithFormat:@"Version %@ (Build 21E236)", v];
 }
@@ -276,20 +321,26 @@ static int hook_uname(struct utsname *buf) {
 
 %hook ASIdentifierManager
 - (NSUUID *)advertisingIdentifier {
-    if (!gEnabled || !gProfile) return %orig;
-    NSString *v = gProfile[@"idfa"];
-    if (v.length) IC_LOG(@"ASIdentifierManager.advertisingIdentifier -> %@", v);
-    return (v.length) ? [[NSUUID alloc] initWithUUIDString:v] : %orig;
+    NSDictionary *prof = snapshot_profile();
+    if (!gEnabled || !prof) return %orig;
+    NSUUID *u = safe_uuid(prof[@"idfa"]);
+    if (u) {
+        IC_LOG(@"ASIdentifierManager.advertisingIdentifier -> %@", u.UUIDString);
+        return u;
+    }
+    return %orig;
 }
 - (BOOL)isAdvertisingTrackingEnabled {
-    if (gEnabled && gProfile && [gProfile[@"idfa"] length]) return YES;
+    NSDictionary *prof = snapshot_profile();
+    if (gEnabled && !gSafeMode && prof && [prof[@"idfa"] length]) return YES;
     return %orig;
 }
 %end
 
 %hook ATTrackingManager
 + (NSUInteger)trackingAuthorizationStatus {
-    if (gEnabled && gProfile && [gProfile[@"idfa"] length]) return 3;
+    NSDictionary *prof = snapshot_profile();
+    if (gEnabled && !gSafeMode && prof && [prof[@"idfa"] length]) return 3;
     return %orig;
 }
 %end
@@ -301,22 +352,26 @@ static int hook_uname(struct utsname *buf) {
 
 %hook CTCarrier
 - (NSString *)carrierName {
-    if (!gEnabled || !gProfile) return %orig;
-    NSString *v = gProfile[@"carrierName"];
+    NSDictionary *prof = snapshot_profile();
+    if (!gEnabled || !prof) return %orig;
+    NSString *v = prof[@"carrierName"];
     return v.length ? v : %orig;
 }
 - (NSString *)mobileCountryCode {
-    if (!gEnabled || !gProfile) return %orig;
-    NSString *v = gProfile[@"mcc"];
+    NSDictionary *prof = snapshot_profile();
+    if (!gEnabled || !prof) return %orig;
+    NSString *v = prof[@"mcc"];
     return v.length ? v : %orig;
 }
 - (NSString *)mobileNetworkCode {
-    if (!gEnabled || !gProfile) return %orig;
-    NSString *v = gProfile[@"mnc"];
+    NSDictionary *prof = snapshot_profile();
+    if (!gEnabled || !prof) return %orig;
+    NSString *v = prof[@"mnc"];
     return v.length ? v : %orig;
 }
 - (BOOL)allowsVOIP {
-    if (gEnabled && gProfile && [gProfile[@"carrierName"] length]) return YES;
+    NSDictionary *prof = snapshot_profile();
+    if (gEnabled && prof && [prof[@"carrierName"] length]) return YES;
     return %orig;
 }
 %end
@@ -342,13 +397,15 @@ static int hook_uname(struct utsname *buf) {
         NULL,
         CFNotificationSuspensionBehaviorDeliverImmediately);
 
-    if (!gEnabled || (!gProfile && !gHideJB)) {
+    if (!gEnabled || (!snapshot_profile() && !gHideJB)) {
         return;
     }
 
-    if (gProfile) {
-        MSHookFunction((void *)sysctlbyname, (void *)hook_sctl,  (void **)&orig_sctl);
-        MSHookFunction((void *)uname,        (void *)hook_uname, (void **)&orig_uname);
+    if (snapshot_profile()) {
+        if (!gSafeMode) {
+            MSHookFunction((void *)sysctlbyname, (void *)hook_sctl,  (void **)&orig_sctl);
+            MSHookFunction((void *)uname,        (void *)hook_uname, (void **)&orig_uname);
+        }
         %init(DeviceSpoof);
         %init(CarrierSpoof);
     }
