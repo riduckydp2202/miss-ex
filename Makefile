@@ -9,30 +9,29 @@ INSTALL_TARGET_PROCESSES = SpringBoard
 
 include $(THEOS)/makefiles/common.mk
 
-# ---- SpringBoard App ----
+# ---- iClean App ----
 APPLICATION_NAME = iClean
 
 iClean_FILES = \
     App/main.m \
-    App/AppDelegate.m \
-    App/ProfileManager.m \
-    App/MainViewController.m \
-    App/ProfileViewController.m \
-    App/AppListViewController.m
+    App/ICAppDelegate.m \
+    App/ICPrefsManager.m \
+    App/ICRootViewController.m \
+    App/ICProfileEditorViewController.m \
+    App/ICAppAssignViewController.m
 
-iClean_FRAMEWORKS         = UIKit Foundation AdSupport CoreTelephony
+iClean_FRAMEWORKS         = UIKit Foundation
 iClean_CFLAGS             = -fobjc-arc -Wno-deprecated-declarations -Wno-arc-performSelector-leaks
 iClean_CODESIGN_FLAGS     = -Sentitlements.plist
 iClean_INSTALL_PATH       = /Applications
 
-# ---- Tweak ----
+# ---- iCleanTweak ----
 TWEAK_NAME = iCleanTweak
 
 iCleanTweak_FILES           = Tweak.xm fishhook.c
-iCleanTweak_FRAMEWORKS      = UIKit Foundation AdSupport CoreTelephony CoreLocation Security
+iCleanTweak_FRAMEWORKS      = UIKit Foundation AdSupport CoreTelephony CoreLocation Security WebKit
 iCleanTweak_WEAK_FRAMEWORKS = AppTrackingTransparency
-# IOKit is private on iOS — link via PRIVATE_FRAMEWORKS so Theos
-# finds the SDK stub correctly on both rootful and rootless SDKs.
+# IOKit is private on iOS — link via PRIVATE_FRAMEWORKS
 iCleanTweak_PRIVATE_FRAMEWORKS = IOKit
 iCleanTweak_CFLAGS          = -fobjc-arc -Wno-deprecated-declarations
 iCleanTweak_LIBRARIES       = substrate
