@@ -15,7 +15,7 @@
 //   NSUserDefaults hook  NEW — blocks Shopee cached device token reads (deepHook)
 //   DeviceSpec struct  NEW fields: pt_w, pt_h, scale (reserved; not hooked on UIScreen
 //                      to avoid layout breakage — declare model matching real screen dims)
-
+#include <dlfcn.h>
 #import <substrate.h>
 #import <UIKit/UIKit.h>
 #import <AdSupport/ASIdentifierManager.h>
@@ -415,7 +415,8 @@ static int hook_uname(struct utsname *buf) {
 // MIB constants used without headers to avoid SDK compatibility issues:
 //   CTL_HW=6: HW_MACHINE=1  HW_MODEL=2  HW_NCPU=3  HW_CPU_FREQ=15  HW_MEMSIZE=24
 //   CTL_KERN=1: KERN_HOSTNAME=10  KERN_BOOTARGS=21
-
+static int      (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t) = NULL;
+static char    *(*orig_getenv)(const char *)                                    = NULL;
 static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlen,
                        void *newp, size_t newlen) {
     if (!orig_sysctl) return EFAULT;
@@ -484,8 +485,6 @@ static int   (*orig_lstat)   (const char *, struct stat *)  = NULL;
 static FILE *(*orig_fopen)   (const char *, const char *)   = NULL;
 static char *(*orig_realpath)(const char *, char *)         = NULL;
 // integer sysctl, env, keychain update — NEW
-static int      (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t) = NULL;
-static char    *(*orig_getenv)(const char *)                                    = NULL;
 static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef)         = NULL;
 
 static int hook_open(const char *path, int flags, ...) {
