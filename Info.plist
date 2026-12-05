@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Bundle identity -->
+    <key>CFBundleDisplayName</key>        <string>iClean</string>
+    <key>CFBundleExecutable</key>         <string>iClean</string>
+    <key>CFBundleIdentifier</key>         <string>com.noob.iclean</string>
+    <key>CFBundleName</key>               <string>iClean</string>
+    <key>CFBundleVersion</key>            <string>1</string>
+    <key>CFBundleShortVersionString</key> <string>1.0</string>
+    <key>CFBundleInfoDictionaryVersion</key> <string>6.0</string>
+
+    <!-- REQUIRED: tells SpringBoard this is an app binary, not a bundle/framework -->
+    <key>CFBundlePackageType</key>        <string>APPL</string>
+
+    <!-- REQUIRED: 1 = iPhone, 2 = iPad -->
+    <key>UIDeviceFamily</key>
+    <array>
+        <integer>1</integer>
+    </array>
+
+    <!-- REQUIRED: platform declaration, SpringBoard checks this -->
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>iPhoneOS</string>
+    </array>
+
+    <!-- Deployment target -->
+    <key>MinimumOSVersion</key>           <string>14.0</string>
+
+    <!-- UI config -->
+    <!-- UILaunchStoryboardName REMOVED — empty string caused NSInternalInconsistencyException
+         before main() ran. Programmatic UI needs no launch storyboard key at all. -->
+    <key>UIApplicationSupportsIndirectInputEvents</key> <true/>
+    <key>UIStatusBarStyle</key>           <string>UIStatusBarStyleDarkContent</string>
+    <key>UIRequiresFullScreen</key>       <true/>
+    <key>UIViewControllerBasedStatusBarAppearance</key> <false/>
+</dict>
+</plist>

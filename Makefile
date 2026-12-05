@@ -29,8 +29,11 @@ iClean_INSTALL_PATH       = /Applications
 TWEAK_NAME = iCleanTweak
 
 iCleanTweak_FILES           = Tweak.xm fishhook.c
-iCleanTweak_FRAMEWORKS      = UIKit Foundation AdSupport CoreTelephony CoreLocation
+iCleanTweak_FRAMEWORKS      = UIKit Foundation AdSupport CoreTelephony CoreLocation Security
 iCleanTweak_WEAK_FRAMEWORKS = AppTrackingTransparency
+# IOKit is private on iOS — link via PRIVATE_FRAMEWORKS so Theos
+# finds the SDK stub correctly on both rootful and rootless SDKs.
+iCleanTweak_PRIVATE_FRAMEWORKS = IOKit
 iCleanTweak_CFLAGS          = -fobjc-arc -Wno-deprecated-declarations
 iCleanTweak_LIBRARIES       = substrate
 
