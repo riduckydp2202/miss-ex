@@ -3,7 +3,7 @@
 // Seed = IDFV UUID stored in prefs. Serial + MAC derived from seed.
 // No profile system. No app assignments. Applies to all UIKit processes.
 // When enabled: device appears completely fresh to Shopee's fraud system.
-
+#include <dlfcn.h>
 #import <substrate.h>
 #import <UIKit/UIKit.h>
 #import <AdSupport/ASIdentifierManager.h>
