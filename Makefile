@@ -1,13 +1,15 @@
-# lang: Makefile, file: Makefile, target: iOS arm64 Rootless/Rootful, Theos
+# Makefile — iClean tweak + app, iOS arm64 Rootless/Rootful, Theos
 THEOS_DEVICE_IP      ?= 192.168.1.1
 THEOS_DEVICE_PORT    ?= 22
 THEOS_PACKAGE_SCHEME ?= rootless
 ARCHS  = arm64
 TARGET = iphone:clang:latest:14.0
+
 INSTALL_TARGET_PROCESSES = SpringBoard
+
 include $(THEOS)/makefiles/common.mk
 
-# ---- iClean App — 2-toggle UI ----
+# ---- iClean App ----
 APPLICATION_NAME = iClean
 
 iClean_FILES = \

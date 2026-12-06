@@ -3,8 +3,12 @@
 #import "ICSimpleViewController.h"
 
 @implementation ICAppDelegate
-- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+
+- (BOOL)application:(UIApplication *)app
+    didFinishLaunchingWithOptions:(NSDictionary *)opts {
+
+    self.window = [[UIWindow alloc]
+        initWithFrame:UIScreen.mainScreen.bounds];
     self.window.backgroundColor = UIColor.systemBackgroundColor;
 
     ICSimpleViewController *root = [[ICSimpleViewController alloc]
@@ -17,4 +21,5 @@
     [self.window makeKeyAndVisible];
     return YES;
 }
+
 @end

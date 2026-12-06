@@ -8,6 +8,7 @@
 #import <UIKit/UIKit.h>
 #import <AdSupport/ASIdentifierManager.h>
 #import <Security/Security.h>
+#import <IOKit/IOKitLib.h>
 #include "fishhook.h"
 #include <os/log.h>
 #include <pthread.h>
@@ -24,6 +25,8 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <mach-o/dyld.h>
+#include <dirent.h>
+#include <crt_externs.h>
 #import <CoreTelephony/CTTelephonyNetworkInfo.h>
 
 // ==================== CONFIG ====================
@@ -242,6 +245,15 @@ static OSStatus (*orig_SecCopy)    (CFDictionaryRef, CFTypeRef *)               
 static OSStatus (*orig_SecAdd)     (CFDictionaryRef, CFTypeRef *)                   = NULL;
 static OSStatus (*orig_SecUpdate)  (CFDictionaryRef, CFDictionaryRef)               = NULL;
 static OSStatus (*orig_SecDelete)  (CFDictionaryRef)                                = NULL;
+// Process / shell / filesystem
+static void    *(*orig_dlopen)    (const char *, int)                               = NULL;
+static int      (*orig_system)    (const char *)                                    = NULL;
+static FILE    *(*orig_popen)     (const char *, const char *)                      = NULL;
+static DIR     *(*orig_opendir)   (const char *)                                    = NULL;
+static pid_t    (*orig_getppid)   (void)                                            = NULL;
+// MobileGestalt — private, hooked via MSHook in %ctor
+typedef CFTypeRef (*MGCopyAnswerFn)(CFStringRef);
+static MGCopyAnswerFn orig_MGCopyAnswer = NULL;
 static int      (*orig_getifaddrs) (struct ifaddrs **)                              = NULL;
 static uint32_t (*orig_dyld_count) (void)                                           = NULL;
 static const char *(*orig_dyld_name)(uint32_t)                                      = NULL;
@@ -387,6 +399,76 @@ static uint32_t hook_dyld_count(void) {
 }
 static const char           *hook_dyld_name(uint32_t i) { return orig_dyld_name?orig_dyld_name(!gEnabled||!gHideJB?i:real_to_filtered_idx(i)):NULL; }
 static const struct mach_header *hook_dyld_hdr(uint32_t i) { return orig_dyld_hdr?orig_dyld_hdr(!gEnabled||!gHideJB?i:real_to_filtered_idx(i)):NULL; }
+
+// ==================== ENVIRON PURGE ====================
+// Some SDKs read environ[] directly, bypassing getenv().
+// We zero the values in-place at startup before any app code runs.
+static void purge_dyld_environ(void) {
+    char **env = *_NSGetEnviron();
+    if (!env) return;
+    static const char *kBadPrefixes[] = {
+        "DYLD_INSERT_LIBRARIES=", "DYLD_LIBRARY_PATH=",
+        "DYLD_FORCE_FLAT_NAMESPACE=", "_MSSafeMode=",
+        "SUBSTRATE_USE_DLOPEN=", NULL
+    };
+    for (int i = 0; env[i]; i++) {
+        for (int j = 0; kBadPrefixes[j]; j++) {
+            size_t plen = strlen(kBadPrefixes[j]);
+            if (strncmp(env[i], kBadPrefixes[j], plen) == 0) {
+                size_t total = strlen(env[i]);
+                // zero the value portion in-place, keep "KEY=" harmless
+                if (total > plen) memset(env[i] + plen, 0, total - plen);
+            }
+        }
+    }
+}
+
+// ==================== NEW C HOOKS ====================
+
+// dlopen: block loading JB dylibs by path
+static void *hook_dlopen(const char *path, int mode) {
+    if (gEnabled && gHideJB && path) {
+        if (jb_path(path) ||
+            strstr(path, "MobileSubstrate") || strstr(path, "ellekit") ||
+            strstr(path, "librootsupport")  || strstr(path, "libhooker") ||
+            strstr(path, "libblackjack")    || strstr(path, "Substitute") ||
+            strstr(path, "TweakInject")) {
+            IC_LOG(@"dlopen blocked: %s", path);
+            return NULL;
+        }
+    }
+    return orig_dlopen ? orig_dlopen(path, mode) : NULL;
+}
+
+// system/popen: on stock iOS the sandbox blocks these; simulate same behavior
+static int   hook_system(const char *cmd)               { if (gEnabled&&gHideJB){errno=EPERM;return -1;} return orig_system?orig_system(cmd):-1; }
+static FILE *hook_popen (const char *cmd, const char *t){ if (gEnabled&&gHideJB){errno=EPERM;return NULL;} return orig_popen?orig_popen(cmd,t):NULL; }
+
+// opendir: C-level directory enumeration (bypasses NSFileManager hooks)
+static DIR  *hook_opendir(const char *path) { if (gEnabled&&gHideJB&&jb_path(path)){errno=ENOENT;return NULL;} return orig_opendir?orig_opendir(path):NULL; }
+
+// getppid: on stock iOS, app parent is launchd (pid 1). Some JBs change this.
+static pid_t hook_getppid(void) { if (gEnabled&&gHideJB) return 1; return orig_getppid?orig_getppid():getppid(); }
+
+// MGCopyAnswer: MobileGestalt private API — returns UDID, SerialNumber, etc.
+// Many fraud SDKs use this directly instead of IOKit because it's simpler.
+// Hook via MSHookFunction in %ctor (apps access via dlopen/dlsym, not GOT).
+static CFTypeRef hook_MGCopyAnswer(CFStringRef q) {
+    if (gEnabled && gSeedStr[0]) {
+        if (CFStringCompare(q, CFSTR("UniqueDeviceID"),     0) == kCFCompareEqualTo ||
+            CFStringCompare(q, CFSTR("UniqueDeviceIDData"), 0) == kCFCompareEqualTo) {
+            IC_LOG(@"MobileGestalt UniqueDeviceID spoofed");
+            return CFStringCreateWithCString(kCFAllocatorDefault, gSeedStr, kCFStringEncodingUTF8);
+        }
+        if (CFStringCompare(q, CFSTR("SerialNumber"), 0) == kCFCompareEqualTo && gSerial[0]) {
+            IC_LOG(@"MobileGestalt SerialNumber spoofed");
+            return CFStringCreateWithCString(kCFAllocatorDefault, gSerial, kCFStringEncodingUTF8);
+        }
+        // HardwarePlatform / ProductType leak the machine model — keep real (consistent with hardware)
+        // UniqueChipID (ECID) — cannot fake without kernel access, let it pass
+    }
+    return orig_MGCopyAnswer ? orig_MGCopyAnswer(q) : NULL;
+}
 
 // ==================== OBJC HOOKS ====================
 
@@ -565,6 +647,10 @@ static BOOL shopee_ud_key(NSString *k) {
 
     if (!gEnabled && !gHideJB) return;
 
+    // Step 1: purge DYLD vars from environ[] before ANY app code reads them
+    // This covers SDKs that read environ[] directly instead of calling getenv()
+    if (gHideJB) purge_dyld_environ();
+
     // Always fishhook — GOT rebind, no code patches, no checksum anomaly
     struct rebinding rb[] = {
         {"sysctlbyname",                    (void*)hook_sctl,      (void**)&orig_sctl},
@@ -587,9 +673,37 @@ static BOOL shopee_ud_key(NSString *k) {
         {"_dyld_get_image_name",            (void*)hook_dyld_name,  (void**)&orig_dyld_name},
         {"_dyld_get_image_header",          (void*)hook_dyld_hdr,    (void**)&orig_dyld_hdr},
         {"SecItemDelete",                   (void*)hook_SecDelete,   (void**)&orig_SecDelete},
+        {"dlopen",                          (void*)hook_dlopen,      (void**)&orig_dlopen},
+        {"system",                          (void*)hook_system,      (void**)&orig_system},
+        {"popen",                           (void*)hook_popen,       (void**)&orig_popen},
+        {"opendir",                         (void*)hook_opendir,     (void**)&orig_opendir},
+        {"getppid",                         (void*)hook_getppid,     (void**)&orig_getppid},
     };
     rebind_symbols(rb, sizeof(rb)/sizeof(rb[0]));
-    IC_LOG(@"fishhook: 20 symbols for %@", bid);
+    IC_LOG(@"fishhook: 25 symbols for %@", bid);
+
+    // Step 3: MobileGestalt — private lib, apps access via dlopen/dlsym not GOT.
+    // fishhook can't reach it; MSHookFunction patches it in libMobileGestalt itself.
+    // Both rootful (/usr/lib) and rootless (/var/jb/usr/lib) paths tried.
+    if (gEnabled && gSeedStr[0]) {
+        const char *mg_paths[] = {
+            "/usr/lib/libMobileGestalt.dylib",
+            "/var/jb/usr/lib/libMobileGestalt.dylib",
+            NULL
+        };
+        for (int i = 0; mg_paths[i]; i++) {
+            void *mg = dlopen(mg_paths[i], RTLD_LAZY | RTLD_NOLOAD);
+            if (!mg) mg = dlopen(mg_paths[i], RTLD_LAZY);
+            if (mg) {
+                void *fn = dlsym(mg, "MGCopyAnswer");
+                if (fn) {
+                    MSHookFunction(fn, (void*)hook_MGCopyAnswer, (void**)&orig_MGCopyAnswer);
+                    IC_LOG(@"MobileGestalt hooked at %s", mg_paths[i]);
+                }
+                break;
+            }
+        }
+    }
 
     %init(FreshDevice);
     if (gHideJB) %init(JBHider);
