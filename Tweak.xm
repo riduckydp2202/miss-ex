@@ -2,7 +2,7 @@
 // v3 — 2 toggles (enabled + hideJB), seed-based identity, fishhook only
 // Seed = IDFV UUID stored in prefs. Serial + MAC derived from seed.
 // No profile system. No app assignments. Applies to all UIKit processes.
-// When enabled: device appears completely fresh to Shopee's fraud system.\
+// When enabled: device appears completely fresh to Shopee's fraud system.
 
 #import <substrate.h>
 #import <UIKit/UIKit.h>
@@ -24,7 +24,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <mach-o/dyld.h>
-#include <IOKit/IOKitLib.h>
+#import <CoreTelephony/CTTelephonyNetworkInfo.h>
 
 // ==================== CONFIG ====================
 #define PREFS_ROOTFUL  @"/var/mobile/Library/Preferences/com.noob.iclean.plist"
@@ -81,6 +81,25 @@ static void derive_mac(uint8_t mac[6]) {
     mac[0] = bytes[0] & 0xFC;
     mac[1] = bytes[1]; mac[2] = bytes[2];
     mac[3] = bytes[3]; mac[4] = bytes[4]; mac[5] = bytes[5];
+}
+
+// IDFA: derived from seed by shifting each hex digit +7 mod 16.
+// Different from IDFV (different UUID) but deterministic → stable per identity.
+static NSUUID *idfa_from_seed(void) {
+    if (!gSeedStr[0]) return nil;
+    char buf[37]; memset(buf, 0, sizeof(buf));
+    for (int i = 0; gSeedStr[i] && i < 36; i++) {
+        char c = gSeedStr[i];
+        if (c == '-') { buf[i] = '-'; continue; }
+        int v;
+        if      (c >= '0' && c <= '9') v = c - '0';
+        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+        else { buf[i] = c; continue; }
+        v = (v + 7) % 16;
+        buf[i] = v < 10 ? '0' + v : 'a' + (v - 10);
+    }
+    return [[NSUUID alloc] initWithUUIDString:@(buf)];
 }
 
 // Boottime: stable within session, derived from seed (consistent "recent reset")
@@ -222,6 +241,7 @@ static CFTypeRef(*orig_IOProp)     (io_registry_entry_t, CFStringRef, CFAllocato
 static OSStatus (*orig_SecCopy)    (CFDictionaryRef, CFTypeRef *)                   = NULL;
 static OSStatus (*orig_SecAdd)     (CFDictionaryRef, CFTypeRef *)                   = NULL;
 static OSStatus (*orig_SecUpdate)  (CFDictionaryRef, CFDictionaryRef)               = NULL;
+static OSStatus (*orig_SecDelete)  (CFDictionaryRef)                                = NULL;
 static int      (*orig_getifaddrs) (struct ifaddrs **)                              = NULL;
 static uint32_t (*orig_dyld_count) (void)                                           = NULL;
 static const char *(*orig_dyld_name)(uint32_t)                                      = NULL;
@@ -329,6 +349,10 @@ static BOOL shopee_kc_key(CFDictionaryRef d) {
 static OSStatus hook_SecCopy  (CFDictionaryRef q, CFTypeRef *r)      { if (gEnabled&&is_shopee()&&shopee_kc_key(q)){if(r)*r=NULL;return errSecItemNotFound;} return orig_SecCopy  ?orig_SecCopy(q,r)  :errSecParam; }
 static OSStatus hook_SecAdd   (CFDictionaryRef q, CFTypeRef *r)      { if (gEnabled&&is_shopee()&&shopee_kc_key(q)){if(r)*r=NULL;return errSecSuccess;}      return orig_SecAdd   ?orig_SecAdd(q,r)   :errSecParam; }
 static OSStatus hook_SecUpdate(CFDictionaryRef q, CFDictionaryRef a) { if (gEnabled&&is_shopee()&&shopee_kc_key(q)){              return errSecSuccess;}      return orig_SecUpdate?orig_SecUpdate(q,a):errSecParam; }
+// Block delete+recreate test: Shopee deletes old entry then tries SecItemAdd.
+// Without this hook the delete succeeds, our SecItemAdd block fires, leaving no entry.
+// But a stale entry might exist from before our tweak was installed — delete blocks it.
+static OSStatus hook_SecDelete(CFDictionaryRef q) { if (gEnabled&&is_shopee()&&shopee_kc_key(q)){ IC_LOG(@"Keychain delete blocked"); return errSecSuccess; } return orig_SecDelete?orig_SecDelete(q):errSecParam; }
 
 // MAC address: derived from seed — consistent per identity
 static int hook_getifaddrs(struct ifaddrs **ifap) {
@@ -435,15 +459,48 @@ static const struct mach_header *hook_dyld_hdr(uint32_t i) { return orig_dyld_hd
 %end
 
 %hook ASIdentifierManager
-// Fresh random IDFA per session — Shopee can't link across reinstalls
+// Seed-derived stable IDFA — consistent per identity, different from IDFV.
+// Critical for M04: IDFA must be the same value throughout the entire checkout session.
 - (NSUUID *)advertisingIdentifier {
-    if (!gEnabled) return %orig;
+    if (!gEnabled || !gSeedStr[0]) return %orig;
     static NSUUID *fIDFA = nil;
     static dispatch_once_t t;
-    dispatch_once(&t, ^{ fIDFA = [NSUUID UUID]; });
-    return fIDFA;
+    dispatch_once(&t, ^{ fIDFA = idfa_from_seed(); });
+    return fIDFA ?: %orig;
 }
-- (BOOL)isAdvertisingTrackingEnabled { return gEnabled ? NO : %orig; }
+// Return YES so Shopee treats this as a consenting new device (clean signal)
+- (BOOL)isAdvertisingTrackingEnabled { return gEnabled ? YES : %orig; }
+%end
+
+%hook ATTrackingManager
++ (NSUInteger)trackingAuthorizationStatus { return gEnabled ? 3 : %orig; } // 3 = Authorized
+%end
+
+// CTTelephonyNetworkInfo — network-level carrier consistency.
+// CTCarrier hooks handle per-carrier objects; this handles the top-level network info.
+%hook CTTelephonyNetworkInfo
+- (NSString *)currentRadioAccessTechnology {
+    // LTE is the most common, least suspicious radio type
+    return gEnabled ? @"CTRadioAccessTypeLTE" : %orig;
+}
+%end
+
+// HTTP cookie filter — blocks Shopee writing device-identity cookies that
+// survive reinstall and re-link the new session to the old device fingerprint.
+%hook NSHTTPCookieStorage
+- (void)setCookie:(NSHTTPCookie *)cookie {
+    if (gEnabled && is_shopee() && cookie) {
+        NSString *name = cookie.name.lowercaseString;
+        if ([name containsString:@"device_id"]   || [name containsString:@"install_id"] ||
+            [name containsString:@"fingerprint"] || [name containsString:@"client_id"]  ||
+            [name containsString:@"deviceid"]    || [name containsString:@"clientid"]) {
+            IC_LOG(@"Cookie blocked: %@", cookie.name);
+            return;
+        }
+    }
+    %orig;
+}
+- (void)deleteCookie:(NSHTTPCookie *)cookie { %orig; }
 %end
 
 // Block Shopee reading/writing device identity from UserDefaults
@@ -528,10 +585,11 @@ static BOOL shopee_ud_key(NSString *k) {
         {"getifaddrs",                      (void*)hook_getifaddrs, (void**)&orig_getifaddrs},
         {"_dyld_image_count",               (void*)hook_dyld_count, (void**)&orig_dyld_count},
         {"_dyld_get_image_name",            (void*)hook_dyld_name,  (void**)&orig_dyld_name},
-        {"_dyld_get_image_header",          (void*)hook_dyld_hdr,   (void**)&orig_dyld_hdr},
+        {"_dyld_get_image_header",          (void*)hook_dyld_hdr,    (void**)&orig_dyld_hdr},
+        {"SecItemDelete",                   (void*)hook_SecDelete,   (void**)&orig_SecDelete},
     };
     rebind_symbols(rb, sizeof(rb)/sizeof(rb[0]));
-    IC_LOG(@"fishhook: 19 symbols for %@", bid);
+    IC_LOG(@"fishhook: 20 symbols for %@", bid);
 
     %init(FreshDevice);
     if (gHideJB) %init(JBHider);
