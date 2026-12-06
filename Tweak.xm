@@ -2,7 +2,7 @@
 // v3 — 2 toggles (enabled + hideJB), seed-based identity, fishhook only
 // Seed = IDFV UUID stored in prefs. Serial + MAC derived from seed.
 // No profile system. No app assignments. Applies to all UIKit processes.
-// When enabled: device appears completely fresh to Shopee's fraud system.
+// When enabled: device appears completely fresh to Shopee's fraud system.\
 
 #import <substrate.h>
 #import <UIKit/UIKit.h>
@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <mach-o/dyld.h>
+#include <IOKit/IOKitLib.h>
 
 // ==================== CONFIG ====================
 #define PREFS_ROOTFUL  @"/var/mobile/Library/Preferences/com.noob.iclean.plist"
