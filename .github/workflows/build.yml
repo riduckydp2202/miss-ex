@@ -1,54 +1,87 @@
-name: Build iClean .deb
+name: Build iClean IPA
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      scheme:
-        description: "Package scheme (rootless for Dopamine/palera1n, rootful for unc0ver/checkra1n)"
-        required: true
-        default: "rootless"
-        type: choice
-        options:
-          - rootless
-          - rootful
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    name: Build IPA (rootless)
+    runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential fakeroot rsync curl perl zip git libxml2 libtinfo6 xz-utils dpkg
+          sudo apt-get update -qq
+          sudo apt-get install -y make git curl perl zip unzip
 
-      - name: Install Theos, Linux toolchain, and iOS SDK
+      - name: Setup Theos
         run: |
-          export THEOS="$HOME/theos"
-          git clone --recursive --depth=1 https://github.com/theos/theos.git "$THEOS"
-          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
-          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz" | tar -xJ -C "$THEOS/toolchain/"
-          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
-          "$THEOS/bin/install-sdk" latest
-          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          export THEOS=/opt/theos
+          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+          echo "THEOS=/opt/theos" >> $GITHUB_ENV
+          echo "/opt/theos/bin"   >> $GITHUB_PATH
 
-      - name: Build .deb package
+      - name: Build package + stage
         run: |
-          SCHEME="${{ github.event.inputs.scheme || 'rootless' }}"
-          if [ "$SCHEME" = "rootful" ]; then
-            make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=
-          else
-            make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+
+      - name: Create IPA
+        run: |
+          # Extract app from .deb — works for both rootful and rootless staging paths.
+          # Rootless scheme stages app under var/jb/Applications/, not Applications/,
+          # so `find _` misses it. The .deb always has the right layout regardless.
+          DEB=$(ls packages/*.deb 2>/dev/null | head -1)
+          if [ -z "$DEB" ]; then
+            echo "ERROR: no .deb found in packages/"
+            ls packages/ 2>/dev/null || true
+            exit 1
           fi
-          ls -lh packages/
+          echo "Extracting from: $DEB"
 
-      - name: Upload .deb artifact
+          mkdir -p /tmp/deb_root
+          dpkg-deb -x "$DEB" /tmp/deb_root
+
+          echo "--- .deb contents (top-level) ---"
+          find /tmp/deb_root -maxdepth 4 -type d | head -30
+
+          APP=$(find /tmp/deb_root -name "iClean.app" -type d | head -1)
+          if [ -z "$APP" ]; then
+            echo "ERROR: iClean.app not found inside .deb"
+            find /tmp/deb_root -type f | head -40
+            exit 1
+          fi
+          echo "App path inside .deb: $APP"
+          echo "Dylib bundled: $(ls -lh $APP/iCleanTweak.dylib 2>/dev/null || echo NOT FOUND)"
+
+          # Sign app binary with ldid (bundled in Theos)
+          $THEOS/bin/ldid -Sentitlements.plist "$APP/iClean"
+
+          # Package as IPA
+          mkdir -p Payload
+          cp -r "$APP" Payload/
+          zip -qr iClean.ipa Payload/
+          rm -rf Payload /tmp/deb_root
+
+          echo "IPA size: $(du -h iClean.ipa | cut -f1)"
+          ls -lh iClean.ipa
+
+      - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: iClean-deb-${{ github.event.inputs.scheme || 'rootless' }}
+          name: iClean-IPA
+          path: iClean.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload .deb (bonus)
+        uses: actions/upload-artifact@v4
+        with:
+          name: iClean-deb-rootless
           path: packages/*.deb
+          if-no-files-found: warn
+          retention-days: 30
