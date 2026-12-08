@@ -28,6 +28,18 @@
 #include <dirent.h>
 #include <crt_externs.h>
 #include <spawn.h>
+#include <dlfcn.h>
+// RTLD_* guards — Theos Ubuntu CI runner's iPhoneOS SDK cross-compile headers
+// do not export these from dlfcn.h. Darwin values match iOS arm64 ABI exactly.
+#ifndef RTLD_LAZY
+#  define RTLD_LAZY   0x1
+#endif
+#ifndef RTLD_NOW
+#  define RTLD_NOW    0x2
+#endif
+#ifndef RTLD_NOLOAD
+#  define RTLD_NOLOAD 0x10
+#endif
 #import <CoreTelephony/CTTelephonyNetworkInfo.h>
 
 // ==================== CONFIG ====================
