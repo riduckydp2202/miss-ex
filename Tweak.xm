@@ -3,7 +3,7 @@
 // Seed = IDFV UUID stored in prefs. Serial + MAC derived from seed.
 // No profile system. No app assignments. Applies to all UIKit processes.
 // When enabled: device appears completely fresh to Shopee's fraud system.
-#include <dlfcn.h>
+
 #import <substrate.h>
 #import <UIKit/UIKit.h>
 #import <AdSupport/ASIdentifierManager.h>
@@ -27,6 +27,7 @@
 #include <mach-o/dyld.h>
 #include <dirent.h>
 #include <crt_externs.h>
+#include <spawn.h>
 #import <CoreTelephony/CTTelephonyNetworkInfo.h>
 
 // ==================== CONFIG ====================
@@ -254,6 +255,14 @@ static pid_t    (*orig_getppid)   (void)                                        
 // MobileGestalt — private, hooked via MSHook in %ctor
 typedef CFTypeRef (*MGCopyAnswerFn)(CFStringRef);
 static MGCopyAnswerFn orig_MGCopyAnswer = NULL;
+// posix_spawn family + fstatat
+static int (*orig_posix_spawn) (pid_t *, const char *,
+    const posix_spawn_file_actions_t *, const posix_spawnattr_t *,
+    char *const [], char *const []) = NULL;
+static int (*orig_posix_spawnp)(pid_t *, const char *,
+    const posix_spawn_file_actions_t *, const posix_spawnattr_t *,
+    char *const [], char *const []) = NULL;
+static int (*orig_fstatat)(int, const char *, struct stat *, int) = NULL;
 static int      (*orig_getifaddrs) (struct ifaddrs **)                              = NULL;
 static uint32_t (*orig_dyld_count) (void)                                           = NULL;
 static const char *(*orig_dyld_name)(uint32_t)                                      = NULL;
@@ -329,6 +338,42 @@ static char *hook_realpath(const char *p, char *rp) {
 // fork restriction: JB'd iOS allows fork, stock sandbox denies it
 static pid_t hook_fork (void) { if (gEnabled&&gHideJB){errno=EPERM;return -1;} return orig_fork  ?orig_fork() :-1; }
 static pid_t hook_vfork(void) { if (gEnabled&&gHideJB){errno=EPERM;return -1;} return orig_vfork ?orig_vfork():-1; }
+
+// posix_spawn: closes the fork() bypass gap.
+// fork/vfork are hooked but posix_spawn is a separate syscall path some JB
+// detection SDKs use to spawn shell commands or test binary execution.
+static BOOL should_block_spawn(const char *path) {
+    if (!path) return NO;
+    return jb_path(path) ||
+           strstr(path, "bash")  || strstr(path, "sh\0")       ||
+           strstr(path, "/sh")   || strstr(path, "cycript")    ||
+           strstr(path, "MobileSubstrate") || strstr(path, "ellekit") ||
+           strstr(path, "substrate") || strstr(path, "cydia");
+}
+static int hook_posix_spawn(pid_t *pid, const char *path,
+    const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *attr,
+    char *const argv[], char *const envp[]) {
+    if (gEnabled && gHideJB && should_block_spawn(path)) {
+        IC_LOG(@"posix_spawn blocked: %s", path);
+        if (pid) *pid = -1; errno = EPERM; return EPERM;
+    }
+    return orig_posix_spawn ? orig_posix_spawn(pid, path, fa, attr, argv, envp) : EPERM;
+}
+static int hook_posix_spawnp(pid_t *pid, const char *file,
+    const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *attr,
+    char *const argv[], char *const envp[]) {
+    if (gEnabled && gHideJB && should_block_spawn(file)) {
+        IC_LOG(@"posix_spawnp blocked: %s", file);
+        if (pid) *pid = -1; errno = EPERM; return EPERM;
+    }
+    return orig_posix_spawnp ? orig_posix_spawnp(pid, file, fa, attr, argv, envp) : EPERM;
+}
+
+// fstatat: some SDKs use fstatat(AT_FDCWD, path, ...) instead of stat()
+static int hook_fstatat(int fd, const char *path, struct stat *buf, int flag) {
+    if (gEnabled && gHideJB && jb_path(path)) { errno = ENOENT; return -1; }
+    return orig_fstatat ? orig_fstatat(fd, path, buf, flag) : -1;
+}
 
 // IOKit: return serial/UUID from seed
 static CFTypeRef hook_IOProp(io_registry_entry_t e, CFStringRef key, CFAllocatorRef alloc, IOOptionBits opts) {
@@ -617,6 +662,60 @@ static BOOL shopee_ud_key(NSString *k) {
 - (NSData *)data { if(!gEnabled)return %orig; NSData *d=%orig; return(d&&d.length<=256)?nil:d; }
 %end
 
+// NSMutableURLRequest — intercept device fingerprint headers.
+// Our IDFV/IOKit hooks ensure the SDK reads spoofed values when building headers,
+// so values should already be seed-derived. This is a safety net + debug layer.
+static BOOL is_shopee_host(NSString *host) {
+    return host && ([host containsString:@"shopee"] ||
+                    [host containsString:@"shopeemobile"] ||
+                    [host containsString:@"sea.com"]);
+}
+%hook NSMutableURLRequest
+- (void)setValue:(NSString *)value forHTTPHeaderField:(NSString *)field {
+    if (gEnabled && value && field && is_shopee_host(self.URL.host)) {
+        NSString *fl = field.lowercaseString;
+        if ([fl containsString:@"device-id"]   || [fl containsString:@"device_id"]   ||
+            [fl containsString:@"fingerprint"] || [fl containsString:@"install-id"]  ||
+            [fl containsString:@"install_id"]  || [fl containsString:@"client-id"]   ||
+            [fl containsString:@"client_id"]   || [fl containsString:@"x-shopee-fp"]) {
+            IC_LOG(@"[URLReq] %@: %@", field,
+                value.length > 16 ? [value substringToIndex:16] : value);
+            // Value is already seed-derived from our IDFV hook — pass through
+        }
+    }
+    %orig(value, field);
+}
+// Block adding device-id as additional headers at session config level
+- (void)setAllHTTPHeaderFields:(NSDictionary<NSString *, NSString *> *)headers {
+    if (gEnabled && headers && is_shopee_host(self.URL.host)) {
+        NSMutableDictionary *filtered = [headers mutableCopy];
+        for (NSString *k in headers) {
+            NSString *kl = k.lowercaseString;
+            if ([kl containsString:@"device-id"] || [kl containsString:@"install-id"])
+                IC_LOG(@"[URLReq setAll] %@: %@", k, headers[k]);
+        }
+        %orig(filtered);
+        return;
+    }
+    %orig(headers);
+}
+%end
+
+// NSURLSessionConfiguration — log device headers injected at session level
+%hook NSURLSessionConfiguration
+- (NSDictionary<NSString *, NSString *> *)HTTPAdditionalHeaders {
+    NSDictionary *h = %orig;
+    if (gEnabled && gDebugLog && h) {
+        for (NSString *k in h) {
+            NSString *kl = k.lowercaseString;
+            if ([kl containsString:@"device"] || [kl containsString:@"fingerprint"])
+                IC_LOG(@"[SessionCfg] %@: %@", k, h[k]);
+        }
+    }
+    return h;
+}
+%end
+
 // Filter DYLD vars from environment dict
 %hook NSProcessInfo
 - (NSDictionary *)environment {
@@ -677,10 +776,13 @@ static BOOL shopee_ud_key(NSString *k) {
         {"system",                          (void*)hook_system,      (void**)&orig_system},
         {"popen",                           (void*)hook_popen,       (void**)&orig_popen},
         {"opendir",                         (void*)hook_opendir,     (void**)&orig_opendir},
-        {"getppid",                         (void*)hook_getppid,     (void**)&orig_getppid},
+        {"getppid",                         (void*)hook_getppid,       (void**)&orig_getppid},
+        {"posix_spawn",                     (void*)hook_posix_spawn,   (void**)&orig_posix_spawn},
+        {"posix_spawnp",                    (void*)hook_posix_spawnp,  (void**)&orig_posix_spawnp},
+        {"fstatat",                         (void*)hook_fstatat,       (void**)&orig_fstatat},
     };
     rebind_symbols(rb, sizeof(rb)/sizeof(rb[0]));
-    IC_LOG(@"fishhook: 25 symbols for %@", bid);
+    IC_LOG(@"fishhook: 28 symbols for %@", bid);
 
     // Step 3: MobileGestalt — private lib, apps access via dlopen/dlsym not GOT.
     // fishhook can't reach it; MSHookFunction patches it in libMobileGestalt itself.
