@@ -58,6 +58,16 @@ jobs:
           echo "App path inside .deb: $APP"
           echo "Dylib bundled: $(ls -lh $APP/iCleanTweak.dylib 2>/dev/null || echo NOT FOUND)"
 
+          # Inject Info.plist — Theos auto-gen may omit required keys on Ubuntu CI
+          if [ ! -f "$APP/Info.plist" ]; then
+            echo "Info.plist missing — injecting from repo"
+            cp Info.plist "$APP/Info.plist"
+          else
+            echo "Info.plist present — overwriting with repo version to ensure correct keys"
+            cp Info.plist "$APP/Info.plist"
+          fi
+          echo "Info.plist: $(cat $APP/Info.plist | grep CFBundleIdentifier | head -1)"
+
           # Sign with ldid — find dynamically (TrollStore resigns on-device anyway)
           LDID=$(command -v ldid 2>/dev/null \
                 || find /opt/theos -name ldid 2>/dev/null | head -1 \
