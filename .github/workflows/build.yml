@@ -58,8 +58,16 @@ jobs:
           echo "App path inside .deb: $APP"
           echo "Dylib bundled: $(ls -lh $APP/iCleanTweak.dylib 2>/dev/null || echo NOT FOUND)"
 
-          # Sign app binary with ldid (bundled in Theos)
-          $THEOS/bin/ldid -Sentitlements.plist "$APP/iClean"
+          # Sign with ldid — find dynamically (TrollStore resigns on-device anyway)
+          LDID=$(command -v ldid 2>/dev/null \
+                || find /opt/theos -name ldid 2>/dev/null | head -1 \
+                || true)
+          if [ -n "$LDID" ]; then
+            "$LDID" -Sentitlements.plist "$APP/iClean"
+            echo "Signed with: $LDID"
+          else
+            echo "ldid not found — skipping (TrollStore will sign on device)"
+          fi
 
           # Package as IPA
           mkdir -p Payload
