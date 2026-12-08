@@ -17,6 +17,7 @@ iClean_FRAMEWORKS         = UIKit Foundation
 iClean_CFLAGS             = -fobjc-arc -Wno-deprecated-declarations
 iClean_CODESIGN_FLAGS     = -Sentitlements.plist
 iClean_INSTALL_PATH       = /Applications
+iClean_INFO_PLIST         = Info.plist
 
 # ---- iCleanTweak ----
 TWEAK_NAME = iCleanTweak
